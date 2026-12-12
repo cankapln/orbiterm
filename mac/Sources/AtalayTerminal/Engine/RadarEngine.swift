@@ -630,12 +630,19 @@ final class RadarEngine {
 
         switch rec["type"] as? String {
         case "ai-title":
-            if !S.titleIsCustom, let t = rec["aiTitle"] as? String { S.title = clip(redact(t), 90) }
+            if let t = rec["aiTitle"] as? String {
+                S.aiTitle = clip(redact(t), 90)
+                if !S.titleIsCustom { S.title = S.aiTitle }
+            }
         case "custom-title":
             // Claude's own /rename: it becomes the chat's title. Against a name given here, the newer one wins (ChatNames): one
             // just written is newer; the file's past (a first read, after launch too: a chat resumed later) is left to the list's
-            // scan, which can date it (readTail).
-            if let t = rec["customTitle"] as? String, !t.isEmpty { S.title = clip(redact(t), 90); S.titleIsCustom = true; if f.caughtUp { ChatNames.noteCustom(S.id, t, live: true) } }
+            // scan, which can date it (readTail). An empty one is Claude's "no name" (a name cleared): the AI's title is back.
+            if let t = rec["customTitle"] as? String, !t.isEmpty { S.title = clip(redact(t), 90); S.titleIsCustom = true; if f.caughtUp { ChatNames.noteCustom(S.id, t, path: f.path, live: true) } }
+            else if rec["customTitle"] as? String == "", S.titleIsCustom {
+                S.titleIsCustom = false
+                if !S.aiTitle.isEmpty { S.title = S.aiTitle }
+            }
         case "last-prompt":
             if A == nil, let p = rec["lastPrompt"] as? String { S.lastPrompt = clip(redact(p), 220) }
         case "api-request":
@@ -3550,10 +3557,13 @@ final class RadarEngine {
                 let head = line.prefix(800)
                 let isCustom = head.range(of: Data("\"type\":\"custom-title\"".utf8)) != nil
                 if isCustom, !customSeen, let rec = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                   let t = rec["customTitle"] as? String, !t.isEmpty {
-                    item.title = clip(t, 90)
-                    // The newest name only (the head's may be an old one): against a name typed here, dated by the file.
-                    if tail { ChatNames.noteCustom(id, t) { Self.renamedAt(path, t, until: $0) } }
+                   let t = rec["customTitle"] as? String {
+                    // An empty one is Claude's "no name" (a name cleared): the AI's title stands, not an older name.
+                    if !t.isEmpty {
+                        item.title = clip(t, 90)
+                        // The newest name only (the head's may be an old one): against a name typed here, dated by the file.
+                        if tail { ChatNames.noteCustom(id, t, path: path) { Self.renamedAt(path, t, until: $0) } }
+                    }
                     customSeen = true
                     continue
                 }
@@ -3561,7 +3571,7 @@ final class RadarEngine {
                 let isPrompt = item.lastPrompt.isEmpty && head.range(of: Data("\"type\":\"last-prompt\"".utf8)) != nil
                 let hasCwd = item.cwd.isEmpty && head.range(of: Data("\"cwd\":\"".utf8)) != nil
                 guard isTitle || isPrompt || hasCwd, let rec = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-                if isTitle, item.title.isEmpty, !customSeen, let t = rec["aiTitle"] as? String { item.title = clip(t, 90) }
+                if isTitle, item.title.isEmpty, let t = rec["aiTitle"] as? String { item.title = clip(t, 90) }
                 if isPrompt, item.lastPrompt.isEmpty, let p = rec["lastPrompt"] as? String { item.lastPrompt = clip(p, 160) }
                 if item.cwd.isEmpty, let c = rec["cwd"] as? String { item.cwd = c }
             }

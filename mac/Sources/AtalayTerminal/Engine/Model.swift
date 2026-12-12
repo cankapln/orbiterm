@@ -45,6 +45,8 @@ final class Session: Track {
     var name = "", title = "", lastPrompt = "", cwd = "", branch = "", effort = ""
     /// The title came from Claude's /rename (a custom-title record): a later AI-written one doesn't replace it.
     var titleIsCustom = false
+    /// The AI's own title, kept under a /rename one, for when that is cleared.
+    var aiTitle = ""
     var live = false
     var reg: String?
     var waitingFor: String?

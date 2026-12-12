@@ -34,14 +34,28 @@ nonisolated enum ChatNames {
     /// The engine read a chat's own rename (on the engine's queue). A value not seen before is weighed once against a name typed
     /// here, and the newer wins: one just written (`live`) is newer; else `renamedAt` dates it (read from the transcript, only
     /// when asked, given the time the name was typed). A name typed before typed names kept their time gives way to it.
-    static func noteCustom(_ id: String, _ title: String, live: Bool = false, renamedAt: (Double) -> Double? = { _ in nil }) {
+    /// `path`: the transcript it was read from, for writing ours back (writeToClaude).
+    static func noteCustom(_ id: String, _ title: String, path: String, live: Bool = false, renamedAt: (Double) -> Double? = { _ in nil }) {
         lock.lock()
         guard seen[id] != title else { lock.unlock(); return }
+        if let list = written[id], let want = list.last, title != want, list.contains(title) {
+            // A name Claude held before the one written here, written again from its memory: Claude re-appends its title as
+            // it works without reading the file first, so a chat still open would undo the rename. Not a rename: ours goes in
+            // again after it, and Claude takes it up from the file at its next turn (it reads the file's end then).
+            lock.unlock()
+            if let line = record(id, want) { io.async { append(path, line) } }
+            return
+        }
+        // Ours read back, or Claude's own rename: then what it had before ours no longer counts.
+        let ours = written[id]?.last == title
+        let forget = !ours && written[id] != nil
+        if forget { written[id] = nil }
         seen[id] = title
-        let all = seen, typed = map[id], at = givenAt[id]
+        let all = seen, names = written, typed = map[id], at = givenAt[id]
         lock.unlock()
         UserDefaults.standard.set(all, forKey: "chatCustomSeen")
-        guard let typed else { return }
+        if forget { UserDefaults.standard.set(names, forKey: "chatClaudeNames") }
+        guard !ours, let typed else { return }
         if !live, let at, let renamed = renamedAt(at), renamed < at { return }
         lock.lock()
         let drop = map[id] == typed
@@ -56,14 +70,77 @@ nonisolated enum ChatNames {
         DispatchQueue.main.async { NotificationCenter.default.post(name: superseded, object: id, userInfo: ["name": typed]) }
     }
 
+    /// Claude chats whose name went into their transcript from here (writeToClaude): the custom title Claude had before the
+    /// first one ("" for none), then the ones written, the last being the one that should stand. Kept across launches.
+    nonisolated(unsafe) private static var written = UserDefaults.standard.dictionary(forKey: "chatClaudeNames") as? [String: [String]] ?? [:]
+    /// The transcript writes, one after another in the order asked (two renames in a row must land in that order).
+    private static let io = DispatchQueue(label: "ChatNames.claude", qos: .utility)
+
+    /// A name typed here (nil: the name cleared), written into the Claude chat's transcript as the record Claude's own /rename
+    /// leaves, so `claude --resume` (and /resume) list it by that name too: they take the newest one. Clearing writes back the
+    /// custom title Claude had before ours, or an empty one (Claude's own "no name": its AI title shows again) when it had none;
+    /// not the AI's title, which as a custom title would stop following the chat. A name that never went there is left alone.
+    /// Noted as seen first, so the engine reading it back doesn't take it for a rename made in Claude (noteCustom).
+    static func writeToClaude(_ id: String, path: String, title: String?) {
+        guard path.hasSuffix(".jsonl") else { return }
+        lock.lock()
+        var list = written[id] ?? []
+        if list.isEmpty {
+            guard title != nil else { lock.unlock(); return }
+            list = [seen[id] ?? ""]
+        } else if list.last == (title ?? list[0]) {
+            lock.unlock(); return   // already there
+        }
+        let want = title ?? list[0]
+        written[id] = [list[0]] + list.dropFirst().filter { $0 != want }.suffix(6) + [want]
+        seen[id] = want.isEmpty ? nil : want
+        let all = seen, names = written
+        lock.unlock()
+        UserDefaults.standard.set(all, forKey: "chatCustomSeen")
+        UserDefaults.standard.set(names, forKey: "chatClaudeNames")
+        if let line = record(id, want) { io.async { append(path, line) } }
+    }
+
+    /// Claude's own custom-title line, its keys in its order.
+    private static func record(_ id: String, _ title: String) -> [UInt8]? {
+        func json(_ s: String) -> String? {
+            (try? JSONSerialization.data(withJSONObject: s, options: [.fragmentsAllowed, .withoutEscapingSlashes])).map { String(decoding: $0, as: UTF8.self) }
+        }
+        guard let t = json(title), let s = json(id) else { return nil }
+        return Array("{\"type\":\"custom-title\",\"customTitle\":\(t),\"sessionId\":\(s)}\n".utf8)
+    }
+
+    /// One whole line onto the end of a transcript, in a single O_APPEND write as Claude appends its own, so neither lands
+    /// inside the other's. No O_CREAT: a deleted chat stays deleted. A last line with no newline yet (Claude mid-write, or cut
+    /// off) gets a moment to end, then is closed off first, as Claude does, so ours doesn't run on from it.
+    private static func append(_ path: String, _ line: [UInt8]) {
+        let fd = open(path, O_RDWR | O_APPEND | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        func endsLine() -> Bool {
+            var st = stat(), c: UInt8 = 0
+            guard fstat(fd, &st) == 0, st.st_size > 0 else { return true }
+            return pread(fd, &c, 1, st.st_size - 1) == 1 && c == 10
+        }
+        var whole = endsLine()
+        for _ in 0..<3 where !whole {
+            usleep(50_000)
+            whole = endsLine()
+        }
+        let bytes = whole ? line : [10] + line
+        _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+    }
+
     /// The renames remembered of chats no longer on disk are forgotten (`ids`: every Claude chat's id).
     static func prune(keeping ids: Set<String>) {
         lock.lock()
-        let kept = seen.filter { ids.contains($0.key) }
-        let changed = kept.count != seen.count
+        let kept = seen.filter { ids.contains($0.key) }, keptNames = written.filter { ids.contains($0.key) }
+        let changed = kept.count != seen.count, namesChanged = keptNames.count != written.count
         if changed { seen = kept }
+        if namesChanged { written = keptNames }
         lock.unlock()
         if changed { UserDefaults.standard.set(kept, forKey: "chatCustomSeen") }
+        if namesChanged { UserDefaults.standard.set(keptNames, forKey: "chatClaudeNames") }
     }
 }
 
@@ -169,7 +246,10 @@ final class SidebarModel: ObservableObject {
     /// A new name for a chat; empty gives it back its own.
     func rename(_ id: String, to name: String) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        customTitles[id] = clean.isEmpty ? nil : String(clean.prefix(120))
+        let name = clean.isEmpty ? nil : String(clean.prefix(120))
+        customTitles[id] = name
+        // Claude chats: the same name goes into the transcript, so `claude --resume` lists it (clearing gives Claude its own back).
+        if let item = chat(id), item.tool == "claude" { ChatNames.writeToClaude(id, path: item.path, title: name) }
         renaming = nil
         onRenamed?(id)
     }
